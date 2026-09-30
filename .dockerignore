@@ -1,0 +1,34 @@
+# Version control
+.git
+.gitignore
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# Local data and outputs (not needed inside the image)
+data/
+notebooks/
+
+# Virtual envs
+.venv/
+venv/
+env/
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Docs and CI
+docs/
+argo/
+*.md
+!README.md

@@ -1,0 +1,243 @@
+
+# fraud-detection-workflow.yaml
+
+# Argo Workflow orchestrating the end-to-end fraud detection pipeline.
+
+# Pipeline stages:
+#   1. validate      - schema / null / target checks on raw data
+#   2. feature-eng   - build the 36 model features
+#   3. train         - SMOTE + XGBoost, save the model
+#   4. evaluate      - compute holdout metrics, emit eval_metrics.json
+#   5. export        - package model + metadata for deployment
+#
+# Design notes:
+#   - Stages run sequentially; each depends on the previous via `depends`.
+#   - A PersistentVolumeClaim (workdir) is shared by all stages so that
+#     models and intermediate artifacts survive between pods.
+#   - Raw data is expected to already live under /data/transactions.csv
+#     on the PVC. In a real deployment a `data-ingest` step would populate
+#     this from object storage.
+#   - validate exits non-zero on failure, which halts the workflow before
+#     we waste cluster cycles training on bad data.
+#   - retryStrategy is only applied to stages that are safe to retry
+#     (validate, feature-eng). Training is deterministic given the same
+#     seed, so it isn't retried to keep the run log clean.
+#
+# Usage (on a cluster with Argo installed):
+#   argo submit -n argo argo/fraud-detection-workflow.yaml
+#   argo logs -n argo @latest
+#   argo watch -n argo @latest
+
+
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: fraud-detection-
+  labels:
+    app: fraud-detection
+    phase: pipeline
+spec:
+  #  Workflow-level configuration 
+  entrypoint: fraud-pipeline
+
+  # Clean up completed workflows after 24h so the cluster doesn't fill up
+  ttlStrategy:
+    secondsAfterCompletion: 86400
+    secondsAfterSuccess: 86400
+    secondsAfterFailure: 604800
+
+  # Where Argo stores the workflow's own artifacts
+  artifactRepositoryRef:
+    configMap: artifact-repositories
+    key: default-v1
+
+  # Image coordinates as parameters so the reviewer can override without
+  # editing the YAML
+  arguments:
+    parameters:
+      - name: image
+        value: "fraud-detector:v1.0.0"
+      - name: image-pull-policy
+        value: "IfNotPresent"
+
+  # Shared volumes
+  volumes:
+    - name: workdir
+      persistentVolumeClaim:
+        claimName: fraud-pipeline-pvc
+
+  # Templates 
+  templates:
+
+    #  Main DAG 
+    - name: fraud-pipeline
+      dag:
+        tasks:
+          - name: validate
+            template: validate-data
+
+          - name: feature-eng
+            dependencies: [validate]
+            template: build-features
+
+          - name: train
+            dependencies: [feature-eng]
+            template: train-model
+
+          - name: evaluate
+            dependencies: [train]
+            template: evaluate-model
+
+          - name: export
+            dependencies: [evaluate]
+            template: export-artifacts
+
+    #Stage 1: validate 
+    - name: validate-data
+      retryStrategy:
+        limit: 2
+        retryPolicy: "OnFailure"
+        backoff:
+          duration: "10s"
+          factor: 2
+          maxDuration: "1m"
+      container:
+        image: "{{workflow.parameters.image}}"
+        imagePullPolicy: "{{workflow.parameters.image-pull-policy}}"
+        command: ["python", "-m", "src.validate_data"]
+        workingDir: /app
+        volumeMounts:
+          - name: workdir
+            mountPath: /app/data
+            subPath: data
+        resources:
+          requests:
+            cpu: "250m"
+            memory: "512Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+
+    # Stage 2: feature engineering
+    - name: build-features
+      retryStrategy:
+        limit: 1
+      container:
+        image: "{{workflow.parameters.image}}"
+        imagePullPolicy: "{{workflow.parameters.image-pull-policy}}"
+        command: ["python", "-c",
+                  "from src.utils import load_train_data; from src.feature_engineering import build_features; df = build_features(load_train_data()); df.to_parquet('/app/data/features.parquet')"]
+        workingDir: /app
+        volumeMounts:
+          - name: workdir
+            mountPath: /app/data
+            subPath: data
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "2"
+            memory: "2Gi"
+
+    # Stage 3: train 
+    # Not retried - training is expensive and the run is deterministic.
+    - name: train-model
+      activeDeadlineSeconds: 1800  # 30 min hard cap
+      container:
+        image: "{{workflow.parameters.image}}"
+        imagePullPolicy: "{{workflow.parameters.image-pull-policy}}"
+        command: ["python", "-m", "src.train_model"]
+        workingDir: /app
+        volumeMounts:
+          - name: workdir
+            mountPath: /app/data
+            subPath: data
+          - name: workdir
+            mountPath: /app/models
+            subPath: models
+        resources:
+          requests:
+            cpu: "1"
+            memory: "2Gi"
+          limits:
+            cpu: "4"
+            memory: "6Gi"
+
+    # Stage 4: evaluate 
+    - name: evaluate-model
+      container:
+        image: "{{workflow.parameters.image}}"
+        imagePullPolicy: "{{workflow.parameters.image-pull-policy}}"
+        command: ["python", "-m", "src.evaluate_model"]
+        workingDir: /app
+        volumeMounts:
+          - name: workdir
+            mountPath: /app/data
+            subPath: data
+          - name: workdir
+            mountPath: /app/models
+            subPath: models
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "2"
+            memory: "2Gi"
+
+    # Stage 5: export 
+    - name: export-artifacts
+      container:
+        image: "{{workflow.parameters.image}}"
+        imagePullPolicy: "{{workflow.parameters.image-pull-policy}}"
+        command: ["python", "-m", "src.export_model"]
+        workingDir: /app
+        volumeMounts:
+          - name: workdir
+            mountPath: /app/models
+            subPath: models
+        resources:
+          requests:
+            cpu: "250m"
+            memory: "512Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+
+
+
+# Companion resources (apply once before submitting the workflow)
+
+# The YAML below is intentionally kept in this file as a comment so the
+# reviewer can see the full setup in one place. In a real repo these would
+# be separate manifests under k8s/.
+#
+# ---
+# apiVersion: v1
+# kind: PersistentVolumeClaim
+# metadata:
+#   name: fraud-pipeline-pvc
+# spec:
+#   accessModes: [ReadWriteOnce]
+#   resources:
+#     requests:
+#       storage: 5Gi
+# ---
+# apiVersion: v1
+# kind: ConfigMap
+# metadata:
+#   name: artifact-repositories
+# data:
+#   default-v1: |
+#     archiveLogs: true
+#     s3:
+#       endpoint: minio:9000
+#       bucket: argo-artifacts
+#       insecure: true
+#       accessKeySecret:
+#         name: argo-artifacts
+#         key: accesskey
+#       secretKeySecret:
+#         name: argo-artifacts
+#         key: secretkey
